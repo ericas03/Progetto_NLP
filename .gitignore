@@ -1,0 +1,21 @@
+# Dataset, audio e archivi pesanti
+data/
+*.mp3
+*.wav
+*.zip
+
+# Pesi dei modelli addestrati
+*.pt
+*.bin
+*.safetensors
+
+# Ambiente virtuale e cache Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# File di sistema PyCharm e macOS
+.idea/
+.DS_Store
