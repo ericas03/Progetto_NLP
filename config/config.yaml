@@ -1,0 +1,27 @@
+seed: 42
+
+paths:
+  train_dir: "data/train"
+  test_dir: "data/test"
+  audio_train_dir: "data/audio_train"
+  audio_test_dir: "data/audio_test"
+  processed_dir: "data/processed"
+  folds_file: "data/processed/folds_speaker_split.json"
+  checkpoints_dir: "checkpoints"
+  results_dir: "results"
+
+cv:
+  n_splits: 5
+
+models:
+  bert_name: "dbmdz/bert-base-italian-xxl-cased"
+  umberto_name: "Musixmatch/umberto-commoncrawl-cased-v1"
+  max_length: 256
+  span_start_token: "[TGT]"
+  span_end_token: "[/TGT]"
+
+training:
+  batch_size: 16
+  learning_rate: 2.0e-5
+  weight_decay: 0.01
+  epochs: 5

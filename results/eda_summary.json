@@ -1,0 +1,34 @@
+{
+  "train_distributions": {
+    "impols_task1.train.csv_tag": {
+      "0": 912,
+      "1": 912
+    },
+    "impols_task2.train.csv_tag": {
+      "IMP": 456,
+      "PPP": 456
+    },
+    "impols_task3.train.csv_tag": {
+      "IMPconv": 152,
+      "IMPgen": 152,
+      "IMPcvrs": 152
+    }
+  },
+  "audio_check": {
+    "train": {
+      "expected": 1824,
+      "found": 1824,
+      "empty": 0
+    },
+    "test": {
+      "expected": 813,
+      "found": 813,
+      "empty": 0
+    }
+  },
+  "speakers": {
+    "train_unique": 123,
+    "test_unique": 26,
+    "overlap": 0
+  }
+}

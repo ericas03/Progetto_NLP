@@ -19,3 +19,5 @@ __pycache__/
 # File di sistema PyCharm e macOS
 .idea/
 .DS_Store
+
+checkpoints/checkpoints/
