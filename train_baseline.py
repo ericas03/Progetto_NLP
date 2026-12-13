@@ -1,172 +1,228 @@
+import gzip
 import json
+import math
+import re
+from collections import Counter
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
 from scipy.sparse import hstack
-from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import f1_score
-from sklearn.model_selection import StratifiedGroupKFold
-from sklearn.preprocessing import Normalizer
+from sklearn.preprocessing import StandardScaler
+
 from data_classes.dataset import load_unified_split
 from utils import load_config, log_metrics_to_csv, set_seed
 
 
-def build_sparse_features(train_df: pd.DataFrame, val_df: pd.DataFrame):
-    """Combina n-grammi di parole e sotto-parole (char_wb) distinguendo span e contesto."""
-    vec_span_word = TfidfVectorizer(ngram_range=(1, 2), max_features=8000, sublinear_tf=True)
-    vec_span_char = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), max_features=10000, sublinear_tf=True)
-    vec_left = TfidfVectorizer(ngram_range=(1, 2), max_features=5000, sublinear_tf=True)
-    vec_ctx = TfidfVectorizer(ngram_range=(1, 2), max_features=10000, sublinear_tf=True)
+TOKEN_PATTERN = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]+")
+FASTTEXT_VEC_GZ = Path("embeddings/cc.it.300.vec.gz")
+FASTTEXT_CACHE = Path("embeddings/fasttext_it_impols_cache.npz")
+FASTTEXT_DIM = 300
+
+
+def tokenize(text: str) -> list[str]:
+    return TOKEN_PATTERN.findall(str(text))
+
+
+def load_or_build_fasttext_subset(texts: list[str]) -> dict[str, np.ndarray]:
+    """Estrae dal file ufficiale solo i vettori delle parole presenti nel corpus e li salva in cache."""
+    needed_words = set()
+    for text in texts:
+        for tok in tokenize(text):
+            needed_words.add(tok)
+            needed_words.add(tok.lower())
+
+    if FASTTEXT_CACHE.exists():
+        cached = np.load(FASTTEXT_CACHE, allow_pickle=False)
+        words = cached["words"].tolist()
+        matrix = cached["matrix"]
+        emb = {w: matrix[i] for i, w in enumerate(words)}
+        if len(needed_words) > 0 and sum(w in emb for w in needed_words) / len(needed_words) > 0.70:
+            print(f"Cache FastText caricata: {len(emb):,} vettori ({FASTTEXT_CACHE})")
+            return emb
+
+    if not FASTTEXT_VEC_GZ.exists():
+        raise FileNotFoundError(
+            f"File {FASTTEXT_VEC_GZ} non trovato. Scaricalo prima nella cartella embeddings/."
+        )
+
+    print(f"Estrazione vettori FastText da {FASTTEXT_VEC_GZ}...")
+    emb: dict[str, np.ndarray] = {}
+    with gzip.open(FASTTEXT_VEC_GZ, "rt", encoding="utf-8", errors="ignore") as f:
+        _ = f.readline()
+        for line in f:
+            parts = line.rstrip().split(" ")
+            if len(parts) != FASTTEXT_DIM + 1:
+                continue
+            word = parts[0]
+            if word in needed_words:
+                emb[word] = np.asarray(parts[1:], dtype=np.float32)
+
+    FASTTEXT_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    words_arr = np.array(list(emb.keys()))
+    mat_arr = (
+        np.vstack([emb[w] for w in words_arr])
+        if len(words_arr) > 0
+        else np.zeros((0, FASTTEXT_DIM), dtype=np.float32)
+    )
+    np.savez_compressed(FASTTEXT_CACHE, words=words_arr, matrix=mat_arr)
+    print(f"Cache salvata in {FASTTEXT_CACHE}: {len(emb):,} parole trovate su {len(needed_words):,} forme distinte.")
+    return emb
+
+
+def compute_idf_weights(texts: pd.Series) -> dict[str, float]:
+    """Calcola i pesi IDF strettamente sul training fold."""
+    n_docs = len(texts)
+    df_counts: Counter[str] = Counter()
+    for text in texts:
+        unique_toks = {t.lower() for t in tokenize(text)}
+        df_counts.update(unique_toks)
+    return {w: math.log((1.0 + n_docs) / (1.0 + count)) + 1.0 for w, count in df_counts.items()}
+
+
+def texts_to_fasttext_matrix(
+    texts: pd.Series, emb: dict[str, np.ndarray], idf_weights: dict[str, float]
+) -> np.ndarray:
+    """Media pesata IDF degli embedding statici FastText per ciascun segmento, con normalizzazione L2."""
+    default_idf = max(idf_weights.values(), default=1.0)
+    out = np.zeros((len(texts), FASTTEXT_DIM), dtype=np.float32)
+
+    for i, text in enumerate(texts):
+        acc = np.zeros(FASTTEXT_DIM, dtype=np.float32)
+        weight_sum = 0.0
+        for tok in tokenize(text):
+            vec = emb.get(tok)
+            if vec is None:
+                vec = emb.get(tok.lower())
+            if vec is not None:
+                w = idf_weights.get(tok.lower(), default_idf)
+                acc += w * vec
+                weight_sum += w
+        if weight_sum > 0.0:
+            acc /= weight_sum
+            norm = float(np.linalg.norm(acc))
+            if norm > 0.0:
+                acc /= norm
+        out[i] = acc
+    return out
+
+
+def build_tfidf_features(train_df: pd.DataFrame, val_df: pd.DataFrame):
+    """Costruisce matrici TF-IDF separate per span, contesto sinistro e testo marcato."""
+    vec_span_w = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True, min_df=2, max_features=12000)
+    vec_span_c = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True, min_df=3, max_features=20000)
+    vec_left_w = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True, min_df=2, max_features=8000)
+    vec_full_w = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True, min_df=2, max_features=15000)
 
     X_tr = hstack([
-        vec_span_word.fit_transform(train_df["span_text"]),
-        vec_span_char.fit_transform(train_df["span_text"]),
-        vec_left.fit_transform(train_df["left_context"]),
-        vec_ctx.fit_transform(train_df["text_marked"]),
+        vec_span_w.fit_transform(train_df["span_text"]),
+        vec_span_c.fit_transform(train_df["span_text"]),
+        vec_left_w.fit_transform(train_df["left_context"]),
+        vec_full_w.fit_transform(train_df["text_marked"]),
     ]).tocsr()
 
     X_va = hstack([
-        vec_span_word.transform(val_df["span_text"]),
-        vec_span_char.transform(val_df["span_text"]),
-        vec_left.transform(val_df["left_context"]),
-        vec_ctx.transform(val_df["text_marked"]),
+        vec_span_w.transform(val_df["span_text"]),
+        vec_span_c.transform(val_df["span_text"]),
+        vec_left_w.transform(val_df["left_context"]),
+        vec_full_w.transform(val_df["text_marked"]),
     ]).tocsr()
-
     return X_tr, X_va
 
 
-def project_to_dense_300d(X_tr, X_va, seed: int = 42) -> tuple[np.ndarray, np.ndarray]:
-    """Proietta la matrice sparsa in uno spazio denso a 300 dimensioni normalizzato (similarità coseno)."""
-    svd = TruncatedSVD(n_components=300, random_state=seed)
-    norm = Normalizer(copy=False)
-    Z_tr = norm.fit_transform(svd.fit_transform(X_tr))
-    Z_va = norm.transform(svd.transform(X_va))
-    return Z_tr, Z_va
+def build_fasttext_features(train_df: pd.DataFrame, val_df: pd.DataFrame, emb: dict[str, np.ndarray]):
+    """Concatena i vettori FastText di span, contesto sinistro e contesto destro."""
+    idf_weights = compute_idf_weights(train_df["text_marked"])
+
+    X_tr = np.hstack([
+        texts_to_fasttext_matrix(train_df["span_text"], emb, idf_weights),
+        texts_to_fasttext_matrix(train_df["left_context"], emb, idf_weights),
+        texts_to_fasttext_matrix(train_df["right_context"], emb, idf_weights),
+    ])
+    X_va = np.hstack([
+        texts_to_fasttext_matrix(val_df["span_text"], emb, idf_weights),
+        texts_to_fasttext_matrix(val_df["left_context"], emb, idf_weights),
+        texts_to_fasttext_matrix(val_df["right_context"], emb, idf_weights),
+    ])
+
+    scaler = StandardScaler()
+    X_tr = scaler.fit_transform(X_tr)
+    X_va = scaler.transform(X_va)
+    return X_tr, X_va
 
 
-def calibrate_st1_threshold(X_tr, train_df: pd.DataFrame, seed: int = 42) -> float:
-    """Trova la soglia ottimale per ST1 tramite 3-fold inner CV sul solo training set."""
-    inner_cv = StratifiedGroupKFold(n_splits=3, shuffle=True, random_state=seed)
-    oof_p1 = np.zeros(len(train_df))
-    oof_st2 = np.empty(len(train_df), dtype=object)
-    oof_st3 = np.empty(len(train_df), dtype=object)
+def run_baseline_experiment(
+    exp_name: str,
+    df: pd.DataFrame,
+    folds: dict,
+    cfg: dict,
+    feature_mode: str,
+    fasttext_emb: dict[str, np.ndarray] | None = None,
+) -> None:
+    print(f"\n================ {exp_name} ================")
+    seed = int(cfg["seed"])
+    c_val = 2.0 if feature_mode == "tfidf" else 0.1
 
-    for in_tr, in_va in inner_cv.split(train_df, train_df["st1_label"], groups=train_df["speaker"]):
-        sub_tr = train_df.iloc[in_tr]
-
-        m1 = LogisticRegression(max_iter=1000, class_weight="balanced", random_state=seed)
-        m1.fit(X_tr[in_tr], sub_tr["st1_label"])
-        oof_p1[in_va] = m1.predict_proba(X_tr[in_va])[:, 1]
-
-        mask2 = (sub_tr["st1_label"] == 1).values
-        m2 = LogisticRegression(max_iter=1000, class_weight="balanced", random_state=seed)
-        m2.fit(X_tr[in_tr][mask2], sub_tr.loc[mask2, "st2_label"])
-        oof_st2[in_va] = m2.predict(X_tr[in_va])
-
-        mask3 = (sub_tr["st2_label"] == "IMP").values
-        m3 = LogisticRegression(max_iter=1000, class_weight="balanced", random_state=seed)
-        m3.fit(X_tr[in_tr][mask3], sub_tr.loc[mask3, "st3_label"])
-        oof_st3[in_va] = m3.predict(X_tr[in_va])
-
-    gold_st2 = train_df["st2_label"].fillna("NONE").values
-    gold_st3 = train_df["st3_label"].fillna("NONE").values
-
-    best_thr, best_score = 0.50, -1.0
-    for thr in np.linspace(0.35, 0.65, 13):
-        pred1 = (oof_p1 >= thr).astype(int)
-        pred2 = np.where(pred1 == 1, oof_st2, "NONE")
-        pred3 = np.where((pred1 == 1) & (oof_st2 == "IMP"), oof_st3, "NONE")
-
-        f1_1 = f1_score(train_df["st1_label"], pred1, average="macro")
-        f1_2 = f1_score(gold_st2, pred2, labels=["IMP", "PPP"], average="macro", zero_division=0)
-        f1_3 = f1_score(gold_st3, pred3, labels=["IMPconv", "IMPgen", "IMPcvrs"], average="macro", zero_division=0)
-        avg = float(np.mean([f1_1, f1_2, f1_3]))
-        if avg > best_score:
-            best_score = avg
-            best_thr = float(thr)
-
-    return best_thr
-
-
-def run_experiment(exp_name: str, use_dense_svd: bool, df: pd.DataFrame, folds: dict, cfg: dict) -> None:
-    seed = cfg["seed"]
     oof_records = []
-    oracle_scores, cascade_scores = [], []
+    fold_scores = []
 
-    print(f"\n==================== {exp_name.upper()} ====================")
-    for fold_idx in range(cfg["cv"]["n_splits"]):
+    for fold_idx in range(int(cfg["cv"]["n_splits"])):
         fold_data = folds[f"fold_{fold_idx}"]
         train_df = df[df["id"].isin(fold_data["train_ids"])].reset_index(drop=True)
         val_df = df[df["id"].isin(fold_data["val_ids"])].reset_index(drop=True)
 
-        X_tr, X_va = build_sparse_features(train_df, val_df)
-        if use_dense_svd:
-            X_tr, X_va = project_to_dense_300d(X_tr, X_va, seed=seed)
+        if feature_mode == "tfidf":
+            X_tr_all, X_va_all = build_tfidf_features(train_df, val_df)
+        else:
+            X_tr_all, X_va_all = build_fasttext_features(train_df, val_df, fasttext_emb)
 
-        best_thr = calibrate_st1_threshold(X_tr, train_df, seed=seed)
+        # Subtask 1: Esplicito (0) vs Implicito (1)
+        clf_st1 = LogisticRegression(C=c_val, max_iter=1000, class_weight="balanced", random_state=seed)
+        clf_st1.fit(X_tr_all, train_df["st1_label"])
+        p1 = clf_st1.predict_proba(X_va_all)
+        st1_pred = clf_st1.predict(X_va_all)
 
-        # Subtask 1
-        clf1 = LogisticRegression(max_iter=1000, class_weight="balanced", random_state=seed)
-        clf1.fit(X_tr, train_df["st1_label"])
-        st1_prob = clf1.predict_proba(X_va)[:, 1]
-        st1_pred = (st1_prob >= best_thr).astype(int)
-
-        # Subtask 2
+        # Subtask 2: PPP vs IMP (addestrato solo sui positivi di ST1)
         mask_tr2 = (train_df["st1_label"] == 1).values
-        clf2 = LogisticRegression(max_iter=1000, class_weight="balanced", random_state=seed)
-        clf2.fit(X_tr[mask_tr2], train_df.loc[mask_tr2, "st2_label"])
-        st2_pred_all = clf2.predict(X_va)
+        clf_st2 = LogisticRegression(C=c_val, max_iter=1000, class_weight="balanced", random_state=seed)
+        clf_st2.fit(X_tr_all[mask_tr2], train_df.loc[mask_tr2, "st2_label"])
+        p2 = clf_st2.predict_proba(X_va_all)
+        st2_classes = list(clf_st2.classes_)
+        st2_pred = clf_st2.predict(X_va_all)
 
-        # Subtask 3
+        # Subtask 3: IMPconv vs IMPgen vs IMPcvrs
         mask_tr3 = (train_df["st2_label"] == "IMP").values
-        clf3 = LogisticRegression(max_iter=1000, class_weight="balanced", random_state=seed)
-        clf3.fit(X_tr[mask_tr3], train_df.loc[mask_tr3, "st3_label"])
-        st3_pred_all = clf3.predict(X_va)
+        clf_st3 = LogisticRegression(C=c_val, max_iter=1000, class_weight="balanced", random_state=seed)
+        clf_st3.fit(X_tr_all[mask_tr3], train_df.loc[mask_tr3, "st3_label"])
+        p3 = clf_st3.predict_proba(X_va_all)
+        st3_classes = list(clf_st3.classes_)
+        st3_pred = clf_st3.predict(X_va_all)
 
-        # Valutazione ORACLE
         mask_va2 = (val_df["st1_label"] == 1).values
         mask_va3 = (val_df["st2_label"] == "IMP").values
         f1_st1 = f1_score(val_df["st1_label"], st1_pred, average="macro")
-        f1_st2_ora = f1_score(val_df.loc[mask_va2, "st2_label"], st2_pred_all[mask_va2], average="macro")
-        f1_st3_ora = f1_score(val_df.loc[mask_va3, "st3_label"], st3_pred_all[mask_va3], average="macro")
-        oracle_m = {
+        f1_st2 = f1_score(val_df.loc[mask_va2, "st2_label"], st2_pred[mask_va2], average="macro")
+        f1_st3 = f1_score(val_df.loc[mask_va3, "st3_label"], st3_pred[mask_va3], average="macro")
+        fold_m = {
             "st1_f1": f1_st1,
-            "st2_f1": f1_st2_ora,
-            "st3_f1": f1_st3_ora,
-            "macro_f1_avg": float(np.mean([f1_st1, f1_st2_ora, f1_st3_ora])),
+            "st2_f1": f1_st2,
+            "st3_f1": f1_st3,
+            "macro_f1_avg": float(np.mean([f1_st1, f1_st2, f1_st3])),
         }
-        oracle_scores.append(oracle_m)
-        log_metrics_to_csv(exp_name, "text", "oracle", fold_idx, oracle_m)
-
-        # Valutazione CASCADE
-        st2_casc = np.where(st1_pred == 1, st2_pred_all, "NONE")
-        st3_casc = np.where((st1_pred == 1) & (st2_pred_all == "IMP"), st3_pred_all, "NONE")
-        f1_st2_casc = f1_score(
-            val_df["st2_label"].fillna("NONE").values, st2_casc, labels=["IMP", "PPP"], average="macro", zero_division=0
-        )
-        f1_st3_casc = f1_score(
-            val_df["st3_label"].fillna("NONE").values,
-            st3_casc,
-            labels=["IMPconv", "IMPgen", "IMPcvrs"],
-            average="macro",
-            zero_division=0,
-        )
-        cascade_m = {
-            "st1_f1": f1_st1,
-            "st2_f1": f1_st2_casc,
-            "st3_f1": f1_st3_casc,
-            "macro_f1_avg": float(np.mean([f1_st1, f1_st2_casc, f1_st3_casc])),
-        }
-        cascade_scores.append(cascade_m)
-        log_metrics_to_csv(exp_name, "text", "cascade", fold_idx, cascade_m)
-
+        fold_scores.append(fold_m)
+        log_metrics_to_csv(exp_name, "text", fold_idx, fold_m)
         print(
-            f"Fold {fold_idx} (thr={best_thr:.2f}) | "
-            f"Oracle Avg={oracle_m['macro_f1_avg']:.4f} (ST1={f1_st1:.4f}, ST2={f1_st2_ora:.4f}, ST3={f1_st3_ora:.4f}) | "
-            f"Cascade Avg={cascade_m['macro_f1_avg']:.4f}"
+            f"Fold {fold_idx} | ST1={f1_st1:.4f} | ST2={f1_st2:.4f} | "
+            f"ST3={f1_st3:.4f} | AVG={fold_m['macro_f1_avg']:.4f}"
         )
+
+        idx_imp = st2_classes.index("IMP")
+        idx_conv = st3_classes.index("IMPconv")
+        idx_gen = st3_classes.index("IMPgen")
+        idx_cvrs = st3_classes.index("IMPcvrs")
 
         for i, row in val_df.iterrows():
             oof_records.append({
@@ -174,39 +230,66 @@ def run_experiment(exp_name: str, use_dense_svd: bool, df: pd.DataFrame, folds: 
                 "fold": fold_idx,
                 "st1_gold": row["st1_label"],
                 "st1_pred": int(st1_pred[i]),
-                "st1_prob": float(st1_prob[i]),
+                "st1_prob_1": float(p1[i, 1]),
                 "st2_gold": row["st2_label"],
-                "st2_pred_oracle": st2_pred_all[i],
-                "st2_pred_cascade": st2_casc[i],
+                "st2_pred": st2_pred[i],
+                "st2_prob_IMP": float(p2[i, idx_imp]),
                 "st3_gold": row["st3_label"],
-                "st3_pred_oracle": st3_pred_all[i],
-                "st3_pred_cascade": st3_casc[i],
+                "st3_pred": st3_pred[i],
+                "st3_prob_IMPconv": float(p3[i, idx_conv]),
+                "st3_prob_IMPgen": float(p3[i, idx_gen]),
+                "st3_prob_IMPcvrs": float(p3[i, idx_cvrs]),
             })
 
-    for mode, scores_list in [("oracle", oracle_scores), ("cascade", cascade_scores)]:
-        mean_m = {k: float(np.mean([s[k] for s in scores_list])) for k in scores_list[0]}
-        log_metrics_to_csv(exp_name, "text", mode, "mean_5fold", mean_m)
-        print(
-            f">>> MEDIA 5-FOLD [{mode.upper()}]: "
-            f"ST1={mean_m['st1_f1']:.4f} | ST2={mean_m['st2_f1']:.4f} | "
-            f"ST3={mean_m['st3_f1']:.4f} | AVG={mean_m['macro_f1_avg']:.4f}"
-        )
+    oof_df = pd.DataFrame(oof_records)
+
+    mean_m = {k: float(np.mean([s[k] for s in fold_scores])) for k in fold_scores[0]}
+    log_metrics_to_csv(exp_name, "text", "mean_5fold", mean_m)
+    print(
+        f">>> MEDIA 5-FOLD {exp_name}: "
+        f"ST1={mean_m['st1_f1']:.4f} | ST2={mean_m['st2_f1']:.4f} | "
+        f"ST3={mean_m['st3_f1']:.4f} | AVG={mean_m['macro_f1_avg']:.4f}"
+    )
 
     pred_dir = Path(cfg["paths"]["results_dir"]) / "predictions"
     pred_dir.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(oof_records).to_csv(pred_dir / f"oof_{exp_name}.csv", index=False)
+    oof_df.to_csv(pred_dir / f"oof_{exp_name}.csv", index=False)
 
 
 def main() -> None:
     cfg = load_config()
-    set_seed(cfg["seed"])
+    set_seed(int(cfg["seed"]))
 
-    df = load_unified_split("train")
+    df_train = load_unified_split("train")
     with open(cfg["paths"]["folds_file"], "r", encoding="utf-8") as f:
         folds = json.load(f)
 
-    run_experiment("tfidf_subword_logreg", use_dense_svd=False, df=df, folds=folds, cfg=cfg)
-    run_experiment("svd_dense_subword_logreg", use_dense_svd=True, df=df, folds=folds, cfg=cfg)
+    # Raccoglie tutti i testi per costruire una sola volta la cache FastText
+    all_texts = df_train["text_raw"].tolist()
+    try:
+        df_test = load_unified_split("test")
+        all_texts.extend(df_test["text_raw"].tolist())
+    except Exception:
+        pass
+
+    fasttext_emb = load_or_build_fasttext_subset(all_texts)
+
+    # Calcola la copertura sui token del training set
+    total_toks, found_toks = 0, 0
+    for text in df_train["text_raw"]:
+        for tok in tokenize(text):
+            total_toks += 1
+            if tok in fasttext_emb or tok.lower() in fasttext_emb:
+                found_toks += 1
+    print(
+        f"Copertura FastText sui token di training: {found_toks:,}/{total_toks:,} "
+        f"({100.0 * found_toks / max(1, total_toks):.2f}%)"
+    )
+
+    run_baseline_experiment("tfidf_subword_logreg", df_train, folds, cfg, feature_mode="tfidf")
+    run_baseline_experiment(
+        "fasttext_pretrained_logreg", df_train, folds, cfg, feature_mode="fasttext", fasttext_emb=fasttext_emb
+    )
 
 
 if __name__ == "__main__":

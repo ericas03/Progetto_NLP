@@ -1,4 +1,3 @@
-import csv
 import json
 import random
 from datetime import datetime
@@ -15,7 +14,7 @@ def load_config(config_path: str = "config/config.yaml") -> dict[str, Any]:
 
 
 def read_impols_csv(filepath: str | Path) -> pd.DataFrame:
-    """Legge i CSV del dataset rilevando automaticamente il separatore (\t, ; oppure ,)."""
+    """Legge i CSV del dataset rilevando automaticamente il separatore."""
     with open(filepath, "r", encoding="utf-8") as f:
         header = f.readline()
 
@@ -47,12 +46,11 @@ def save_json(data: dict[str, Any], filepath: str | Path) -> None:
 def log_metrics_to_csv(
     experiment_name: str,
     modality: str,
-    eval_mode: str,
     fold: str | int,
     metrics: dict[str, float],
     csv_path: str | Path = "results/metrics_summary.csv",
 ) -> None:
-    """Aggiunge una riga con le metriche dell'esperimento in results/metrics_summary.csv."""
+    """Salva o aggiorna una riga di metriche in results/metrics_summary.csv senza creare duplicati."""
     path = Path(csv_path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -60,7 +58,6 @@ def log_metrics_to_csv(
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "experiment": experiment_name,
         "modality": modality,
-        "eval_mode": eval_mode,
         "fold": str(fold),
         "st1_f1": round(metrics.get("st1_f1", 0.0), 4),
         "st2_f1": round(metrics.get("st2_f1", 0.0), 4),
@@ -68,9 +65,16 @@ def log_metrics_to_csv(
         "macro_f1_avg": round(metrics.get("macro_f1_avg", 0.0), 4),
     }
 
-    file_exists = path.exists()
-    with open(path, "a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(row.keys()))
-        if not file_exists:
-            writer.writeheader()
-        writer.writerow(row)
+    if path.exists():
+        df_existing = pd.read_csv(path)
+        mask = (
+            (df_existing["experiment"] == row["experiment"])
+            & (df_existing["modality"] == row["modality"])
+            & (df_existing["fold"].astype(str) == row["fold"])
+        )
+        df_existing = df_existing[~mask]
+        df_out = pd.concat([df_existing, pd.DataFrame([row])], ignore_index=True)
+    else:
+        df_out = pd.DataFrame([row])
+
+    df_out.to_csv(path, index=False)
