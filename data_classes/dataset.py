@@ -1,22 +1,25 @@
 import re
 from pathlib import Path
 import pandas as pd
+import torch
+from torch.utils.data import Dataset
 from utils import load_config, read_impols_csv
 
 
 SPAN_PATTERN = re.compile(r"<s>(.*?)</s>", flags=re.DOTALL)
 
+ST2_LABEL2ID = {"PPP": 0, "IMP": 1}
+ST2_ID2LABEL = {0: "PPP", 1: "IMP"}
+
+ST3_LABEL2ID = {"IMPconv": 0, "IMPgen": 1, "IMPcvrs": 2}
+ST3_ID2LABEL = {0: "IMPconv", 1: "IMPgen", 2: "IMPcvrs"}
+
 
 def format_span_text(
     text: str, start_tok: str = "[TGT]", end_tok: str = "[/TGT]"
 ) -> tuple[str, str, str, str]:
-    """
-    Converte <s>...</s> in [TGT]...[/TGT] ed estrae separatamente:
-    - testo completo marcato
-    - segmento target (span)
-    - contesto precedente (left_context)
-    - contesto successivo (right_context)
-    """
+    """ Converte <s>...</s> in [TGT]...[/TGT] ed estrae: testo completo marcato, segmento target (span),
+    contesto precedente (left_context), contesto successivo (right_context)"""
     match = SPAN_PATTERN.search(text)
     if match:
         target_span = match.group(1).strip()
@@ -32,8 +35,24 @@ def format_span_text(
     return formatted_text, target_span, left_ctx, right_ctx
 
 
+def center_window_around_span(
+    text_marked: str, start_tok: str = "[TGT]", max_words: int = 180
+) -> str:
+    """Mantiene una finestra di parole centrata su [TGT] per evitare troncamenti dello span."""
+    words = text_marked.split()
+    if len(words) <= max_words or start_tok not in words:
+        return text_marked
+    tgt_idx = words.index(start_tok)
+    half = max_words // 2
+    start = max(0, tgt_idx - half)
+    end = min(len(words), start + max_words)
+    if end - start < max_words:
+        start = max(0, end - max_words)
+    return " ".join(words[start:end])
+
+
 def load_unified_split(split: str = "train", config_path: str = "config/config.yaml") -> pd.DataFrame:
-    """Unisce i 3 CSV di train (o test) tramite 'id' in un unico DataFrame strutturato."""
+    """Unisce i 3 CSV tramite 'id' in un unico DataFrame."""
     cfg = load_config(config_path)
     base_dir = Path(cfg["paths"]["train_dir"] if split == "train" else cfg["paths"]["test_dir"])
     start_tok = cfg["models"]["span_start_token"]
@@ -54,3 +73,61 @@ def load_unified_split(split: str = "train", config_path: str = "config/config.y
     df["right_context"] = [p[3] for p in parsed]
 
     return df.rename(columns={"text": "text_raw"})
+
+
+class IMPOLSTextDataset(Dataset):
+
+    def __init__(self, df: pd.DataFrame, tokenizer, max_length: int = 256, start_tok: str = "[TGT]"):
+        self.df = df.reset_index(drop=True)
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+        self.start_tok = start_tok
+        self.max_words = max(120, int(max_length * 0.7))
+
+    def __len__(self) -> int:
+        return len(self.df)
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        row = self.df.iloc[idx]
+        text = center_window_around_span(row["text_marked"], self.start_tok, max_words=self.max_words)
+
+        enc = self.tokenizer(
+            text,
+            truncation=True,
+            max_length=self.max_length,
+            return_tensors="pt",
+        )
+
+        st1 = int(row["st1_label"])
+        st2 = ST2_LABEL2ID[row["st2_label"]] if pd.notna(row["st2_label"]) else -100
+        st3 = ST3_LABEL2ID[row["st3_label"]] if pd.notna(row["st3_label"]) else -100
+
+        return {
+            "input_ids": enc["input_ids"].squeeze(0),
+            "attention_mask": enc["attention_mask"].squeeze(0),
+            "st1_label": torch.tensor(st1, dtype=torch.long),
+            "st2_label": torch.tensor(st2, dtype=torch.long),
+            "st3_label": torch.tensor(st3, dtype=torch.long),
+        }
+
+
+def collate_impols_batch(batch: list[dict[str, torch.Tensor]], pad_token_id: int = 0) -> dict[str, torch.Tensor]:
+    """Padding dinamico fino alla lunghezza massima del singolo batch per ridurre la memoria MPS"""
+    max_len = max(item["input_ids"].size(0) for item in batch)
+    batch_size = len(batch)
+
+    input_ids = torch.full((batch_size, max_len), pad_token_id, dtype=torch.long)
+    attention_mask = torch.zeros((batch_size, max_len), dtype=torch.long)
+
+    for i, item in enumerate(batch):
+        seq_len = item["input_ids"].size(0)
+        input_ids[i, :seq_len] = item["input_ids"]
+        attention_mask[i, :seq_len] = item["attention_mask"]
+
+    return {
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "st1_label": torch.stack([item["st1_label"] for item in batch]),
+        "st2_label": torch.stack([item["st2_label"] for item in batch]),
+        "st3_label": torch.stack([item["st3_label"] for item in batch]),
+    }

@@ -1,4 +1,7 @@
 {
+  "_note": "Riepilogo EDA del dataset IMPOLS: verifica il bilanciamento perfetto delle classi,",
+  "_note": "l'integrita di tutti i file audio .wav e la totale separazione degli oratori tra train e test (overlap: 0),",
+  "_note": " che giustifica la 5-fold CV disgiunta per oratore.",
   "train_distributions": {
     "impols_task1.train.csv_tag": {
       "0": 912,

@@ -16,7 +16,7 @@ cv:
 models:
   bert_name: "dbmdz/bert-base-italian-xxl-cased"
   umberto_name: "Musixmatch/umberto-commoncrawl-cased-v1"
-  max_length: 256
+  max_length: 384
   span_start_token: "[TGT]"
   span_end_token: "[/TGT]"
 
