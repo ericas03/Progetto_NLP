@@ -1,9 +1,18 @@
+import os
+
+os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+os.environ["HF_HUB_VERBOSITY"] = "error"
+os.environ["TRANSFORMERS_VERBOSITY"] = "error"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
 import argparse
 from functools import partial
 import gc
 import json
+import logging
 import math
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import torch
@@ -12,6 +21,7 @@ from sklearn.metrics import f1_score
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer, get_linear_schedule_with_warmup
+from transformers.utils import logging as hf_logging
 
 from data_classes.dataset import (
     IMPOLSTextDataset,
@@ -22,6 +32,16 @@ from data_classes.dataset import (
 )
 from model_classes.transformer_models import SpanAwareMultiTaskModel, SpanAwareSingleTaskModel
 from utils import load_config, log_metrics_to_csv, set_seed
+
+logging.getLogger("transformers").setLevel(logging.ERROR)
+logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
+hf_logging.set_verbosity_error()
+hf_logging.disable_progress_bar()
+try:
+    from huggingface_hub.utils import logging as hub_logging
+    hub_logging.set_verbosity_error()
+except ImportError:
+    pass
 
 
 def get_device(requested: str = "cpu") -> torch.device:
@@ -337,10 +357,13 @@ def main() -> None:
     model_name = cfg["models"]["bert_name"] if args.model == "bert" else cfg["models"]["umberto_name"]
     exp_name = f"{args.model}_{args.arch}"
 
+    print(f"\n{'=' * 70}")
+    print(f"Modello: {exp_name}")
     print(
-        f"Avvio: {exp_name} | Backbone: {model_name} | Device: {device} | "
-        f"Batch={args.batch_size} (effettivo={args.batch_size * args.grad_accum}) | Resume={args.resume}"
+        f"Backbone: {model_name} | Device: {device} | "
+        f"Batch={args.batch_size} (eff={args.batch_size * args.grad_accum}) | Resume={args.resume}"
     )
+    print(f"{'=' * 70}")
 
     tokenizer, start_id, end_id = build_tokenizer(
         model_name, cfg["models"]["span_start_token"], cfg["models"]["span_end_token"]
@@ -360,9 +383,10 @@ def main() -> None:
         train_df = df[df["id"].isin(fold_data["train_ids"])].reset_index(drop=True)
         val_df = df[df["id"].isin(fold_data["val_ids"])].reset_index(drop=True)
         ckpt_path = ckpt_dir / f"fold_{fold_idx}.pt"
+        from_ckpt = False
 
         if args.resume and ckpt_path.exists():
-            print(f"\n[Fold {fold_idx}] Checkpoint trovato ({ckpt_path}), valutazione da pesi salvati...")
+            from_ckpt = True
             ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
             if args.arch == "singletask":
                 p1 = predict_single_head_from_state(
@@ -418,13 +442,14 @@ def main() -> None:
             "st1_f1": f1_st1,
             "st2_f1": f1_st2,
             "st3_f1": f1_st3,
-            "macro_f1_avg": float(np.mean([f1_st1, f1_st2, f1_3 := f1_st3])),
+            "macro_f1_avg": float(np.mean([f1_st1, f1_st2, f1_st3])),
         }
         fold_scores.append(fold_m)
         log_metrics_to_csv(exp_name, "text", fold_idx, fold_m)
 
+        tag = "[addestrato]" if from_ckpt else "[train]"
         print(
-            f"Fold {fold_idx} | ST1={f1_st1:.4f} | ST2={f1_st2:.4f} | "
+            f"Fold {fold_idx} {tag:<7} | ST1={f1_st1:.4f} | ST2={f1_st2:.4f} | "
             f"ST3={f1_st3:.4f} | AVG={fold_m['macro_f1_avg']:.4f}"
         )
 
@@ -449,11 +474,12 @@ def main() -> None:
 
     mean_m = {k: float(np.mean([s[k] for s in fold_scores])) for k in fold_scores[0]}
     log_metrics_to_csv(exp_name, "text", "mean_5fold", mean_m)
+    print("-" * 70)
     print(
-        f" MEDIA 5-FOLD {exp_name}: "
-        f"ST1={mean_m['st1_f1']:.4f} | ST2={mean_m['st2_f1']:.4f} | "
+        f"MEDIA 5-FOLD   | ST1={mean_m['st1_f1']:.4f} | ST2={mean_m['st2_f1']:.4f} | "
         f"ST3={mean_m['st3_f1']:.4f} | AVG={mean_m['macro_f1_avg']:.4f}"
     )
+    print("=" * 70)
 
     pred_dir = Path(cfg["paths"]["results_dir"]) / "predictions"
     pred_dir.mkdir(parents=True, exist_ok=True)
