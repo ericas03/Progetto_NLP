@@ -1,0 +1,5 @@
+timestamp,experiment,modality,fold,st1_f1,st2_f1,st3_f1,macro_f1_avg
+2026-12-16 19:25:37,umberto_singletask,text,test_ensemble,0.9348,0.819,0.4744,0.7427
+2026-12-16 19:25:37,umberto_multitask,text,test_ensemble,0.9274,0.8303,0.519,0.7589
+2026-12-16 19:25:38,audio_hubert_logreg,audio,test_ensemble,0.5488,0.4966,0.3373,0.4609
+2026-12-16 19:25:38,mm_late_stack_umberto_hubert,multimodal,test_ensemble,0.9299,0.838,0.4827,0.7502
