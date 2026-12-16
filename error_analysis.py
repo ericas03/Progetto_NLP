@@ -10,14 +10,16 @@ from utils import load_config
 
 
 def print_cv_summary_with_std(metrics_path: Path) -> None:
+    """Stampa la tabella riassuntiva dei 5 fold per ogni esperimento."""
     if not metrics_path.exists():
         print(f"[WARN] File {metrics_path} non trovato.")
         return
 
     df_m = pd.read_csv(metrics_path)
+    # Esclude la riga aggregata 'mean_5fold' per calcolare media e std solo sui singoli fold
     df_folds = df_m[df_m["fold"].astype(str) != "mean_5fold"].copy()
 
-    print("\n================ RIEPILOGO 5-FOLD CV (MEDIA ± STD) ================")
+    print("\n RIEPILOGO 5-FOLD CV (MEDIA ± STD)")
     rows = []
     for exp, grp in df_folds.groupby("experiment", sort=False):
         row = {"experiment": exp}
@@ -42,12 +44,14 @@ def analyze_subtask(
     exp_name: str,
     top_k: int = 5,
 ) -> np.ndarray:
+    """Calcola report, matrice di confusione, statistiche sugli errori ed esporta i casi errati in CSV."""
     y_true = df[gold_col].values
     y_pred = df[pred_col].values
 
-    print(f"\n---------------- {task_name} ({exp_name}) | N={len(df)} ----------------")
+    print(f"\n {task_name} ({exp_name}) | N={len(df)} ")
     print(classification_report(y_true, y_pred, labels=labels, digits=4, zero_division=0))
 
+    # Matrice di confusione
     cm = confusion_matrix(y_true, y_pred, labels=labels)
     cm_df = pd.DataFrame(
         cm,
@@ -57,6 +61,7 @@ def analyze_subtask(
     print("Matrice di confusione:")
     print(cm_df.to_string())
 
+    # Aggiunge al DataFrame la confidenza del modello, i flag di errore e la lunghezza dello span
     df_err = df.copy()
     df_err["pred_confidence"] = conf_series.values
     df_err["is_error"] = df_err[gold_col] != df_err[pred_col]
@@ -65,12 +70,12 @@ def analyze_subtask(
     n_err = int(df_err["is_error"].sum())
     print(f"\nTotale errori: {n_err}/{len(df_err)} ({100.0 * n_err / max(1, len(df_err)):.2f}%)")
 
-    # Confronto lunghezza span tra corretti ed errati
+    # Confronto lunghezza media dello span tra predizioni corrette ed errate
     mean_ok = df_err.loc[~df_err["is_error"], "span_words"].mean()
     mean_ko = df_err.loc[df_err["is_error"], "span_words"].mean()
     print(f"Lunghezza media span (parole): corretti={mean_ok:.1f} | errati={mean_ko:.1f}")
 
-    # Top oratori per tasso d'errore (almeno 15 esempi nel subtask)
+    # Analisi per oratore (filtrando solo chi ha almeno 15 esempi nel subtask)
     spk_stats = (
         df_err.groupby("speaker")
         .agg(n=("is_error", "size"), errors=("is_error", "sum"), err_rate=("is_error", "mean"))
@@ -81,7 +86,7 @@ def analyze_subtask(
         print("\nOratori con più alto tasso di errore (N >= 15):")
         print(spk_stats.head(5).to_string(index=False))
 
-    # Esporta tutti gli errori ordinati per confidenza decrescente
+    # Salva tutti gli errori ordinati per confidenza decrescente per l'ispezione qualitativa
     errors_only = df_err[df_err["is_error"]].sort_values("pred_confidence", ascending=False)
     cols_to_save = [
         "id",
@@ -98,17 +103,17 @@ def analyze_subtask(
     errors_only[cols_to_save].to_csv(out_csv, index=False)
 
     print(f"\nTop {top_k} errori ad alta confidenza (salvati tutti in {out_csv}):")
-    for _, r in errors_only.head(top_k).iterrows():
-        span_preview = str(r["span_text"]).replace("\n", " ")[:140]
+    for r in errors_only.head(top_k).itertuples(index=False):
+        span_preview = str(r.span_text).replace("\n", " ")[:140]
         print(
-            f"  [id={r['id']} | {r['speaker']} | reale={r[gold_col]} -> pred={r[pred_col]} "
-            f"(conf={r['pred_confidence']:.3f})] \"{span_preview}\""
+            f"  [id={r.id} | {r.speaker} | reale={getattr(r, gold_col)} -> pred={getattr(r, pred_col)} "
+            f"(conf={r.pred_confidence:.3f})] \"{span_preview}\""
         )
 
     return cm
 
-
 def compare_two_models(pred_dir: Path, exp_a: str, exp_b: str) -> None:
+    """Confronta due esperimenti OOF sugli stessi ID contando accordi e disaccordi per subtask."""
     path_a = pred_dir / f"oof_{exp_a}.csv"
     path_b = pred_dir / f"oof_{exp_b}.csv"
     if not (path_a.exists() and path_b.exists()):
@@ -122,7 +127,7 @@ def compare_two_models(pred_dir: Path, exp_a: str, exp_b: str) -> None:
     df_b = df_b.sort_values("id").reset_index(drop=True)
     merged = df_a.merge(df_b, on="id", suffixes=("_a", "_b"))
 
-    print(f"\n================ CONFRONTO ERRORI: {exp_a} vs {exp_b} ================")
+    print(f"\nCONFRONTO ERRORI: {exp_a} vs {exp_b}")
     tasks = [
         ("ST1", merged, "st1_gold_a", "st1_pred_a", "st1_pred_b"),
         ("ST2", merged[merged["st1_gold_a"] == 1], "st2_gold_a", "st2_pred_a", "st2_pred_b"),
@@ -142,9 +147,10 @@ def compare_two_models(pred_dir: Path, exp_a: str, exp_b: str) -> None:
 
 
 def save_plots(cms: dict, metrics_path: Path, exp_name: str, plots_dir: Path) -> None:
+    """Genera e salva i grafici PNG: matrici di confusione normalizzate e grafico a barre comparativo."""
     try:
         import matplotlib
-        matplotlib.use("Agg")
+        matplotlib.use("Agg")  # backend non interattivo per salvare PNG senza aprire finestre
         import matplotlib.pyplot as plt
     except ImportError:
         print("\n[INFO] matplotlib non installato: salto generazione grafici PNG.")
@@ -152,6 +158,7 @@ def save_plots(cms: dict, metrics_path: Path, exp_name: str, plots_dir: Path) ->
 
     plots_dir.mkdir(parents=True, exist_ok=True)
 
+    # Etichette per i titoli e l'asse X dei grafici
     label_map = {
         "tfidf_subword_logreg": "TF-IDF",
         "fasttext_pretrained_logreg": "FastText\npretrained",
@@ -162,7 +169,7 @@ def save_plots(cms: dict, metrics_path: Path, exp_name: str, plots_dir: Path) ->
     }
     pretty_exp = label_map.get(exp_name, exp_name).replace("\n", " ")
 
-    # 1. Matrici di confusione affiancate (ST1, ST2, ST3)
+    # 1. Matrici di confusione affiancate (ST1, ST2, ST3), normalizzate per riga
     fig, axes = plt.subplots(1, 3, figsize=(15, 4.5))
     specs = [
         ("ST1", ["0 (Espl)", "1 (Impl)"]),
@@ -197,7 +204,7 @@ def save_plots(cms: dict, metrics_path: Path, exp_name: str, plots_dir: Path) ->
     fig.savefig(cm_path, dpi=200)
     plt.close(fig)
 
-    # 2. Confronto Macro-F1 tra tutti i modelli in metrics_summary.csv
+    # 2. Confronto Macro-F1 media sui 5 fold tra tutti i modelli in metrics_summary.csv
     if metrics_path.exists():
         df_m = pd.read_csv(metrics_path)
         df_mean = df_m[df_m["fold"].astype(str) == "mean_5fold"].copy()
@@ -247,6 +254,7 @@ def main() -> None:
     if not oof_path.exists():
         raise FileNotFoundError(f"File OOF non trovato: {oof_path}")
 
+    # Unisce le predizioni OOF ai metadati del dataset (speaker, anno, testo dello span)
     df_train = load_unified_split("train")
     df_oof = pd.read_csv(oof_path)
     df_train["id"] = df_train["id"].astype(str)
@@ -259,18 +267,18 @@ def main() -> None:
 
     cms = {}
 
-    # ST1
+    # ST1: tutti gli esempi
     conf_st1 = pd.Series(np.where(df["st1_pred"] == 1, df["st1_prob_1"], 1.0 - df["st1_prob_1"]))
     cms["ST1"] = analyze_subtask(df, "ST1", "st1_gold", "st1_pred", [0, 1], conf_st1, out_dir, args.exp, args.top_k)
 
-    # ST2 (solo veri impliciti: st1_gold == 1)
+    # ST2: valutato solo sui veri impliciti
     df_st2 = df[df["st1_gold"] == 1].reset_index(drop=True)
     conf_st2 = pd.Series(np.where(df_st2["st2_pred"] == "IMP", df_st2["st2_prob_IMP"], 1.0 - df_st2["st2_prob_IMP"]))
     cms["ST2"] = analyze_subtask(
         df_st2, "ST2", "st2_gold", "st2_pred", ["PPP", "IMP"], conf_st2, out_dir, args.exp, args.top_k
     )
 
-    # ST3 (solo vere implicature: st2_gold == "IMP")
+    # ST3: valutato solo sulle vere implicature
     df_st3 = df[df["st2_gold"] == "IMP"].reset_index(drop=True)
     prob_cols_st3 = ["st3_prob_IMPconv", "st3_prob_IMPgen", "st3_prob_IMPcvrs"]
     conf_st3 = df_st3[prob_cols_st3].max(axis=1)
