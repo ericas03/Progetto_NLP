@@ -3,6 +3,7 @@ import random
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
 import numpy as np
 import pandas as pd
 import yaml
@@ -47,20 +48,20 @@ def save_json(data: dict[str, Any], filepath: str | Path) -> None:
 
 
 def log_metrics_to_csv(
-    experiment_name: str,
-    modality: str,
+    modello: str,
+    famiglia: str,
     fold: str | int,
     metrics: dict[str, float],
     csv_path: str | Path = "results/metrics_summary.csv",
 ) -> None:
-    """Salva o aggiorna una riga di metriche in results/metrics_summary.csv senza creare duplicati."""
+    """Salva o aggiorna una riga di metriche in CSV senza creare duplicati."""
     path = Path(csv_path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
     row = {
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "experiment": experiment_name,
-        "modality": modality,
+        "modello": modello,
+        "famiglia": famiglia,
         "fold": str(fold),
         "st1_f1": round(metrics.get("st1_f1", 0.0), 4),
         "st2_f1": round(metrics.get("st2_f1", 0.0), 4),
@@ -69,11 +70,13 @@ def log_metrics_to_csv(
     }
 
     if path.exists():
-        df_existing = pd.read_csv(path)
-        # Rimuove l'eventuale riga precedente dello stesso esperimento/modalità/fold prima di accodare quella nuova
+        df_existing = pd.read_csv(path).rename(
+            columns={"experiment": "modello", "modality": "famiglia"}
+        )
+        # Rimuove l'eventuale riga precedente dello stesso modello/famiglia/fold prima di accodare quella nuova
         mask = (
-            (df_existing["experiment"] == row["experiment"])
-            & (df_existing["modality"] == row["modality"])
+            (df_existing["modello"] == row["modello"])
+            & (df_existing["famiglia"] == row["famiglia"])
             & (df_existing["fold"].astype(str) == row["fold"])
         )
         df_existing = df_existing[~mask]

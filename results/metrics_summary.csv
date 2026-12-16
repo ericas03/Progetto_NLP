@@ -1,4 +1,4 @@
-timestamp,experiment,modality,fold,st1_f1,st2_f1,st3_f1,macro_f1_avg
+timestamp,modello,famiglia,fold,st1_f1,st2_f1,st3_f1,macro_f1_avg
 2026-12-13 18:36:45,tfidf_subword_logreg,text,0,0.6583,0.6146,0.5345,0.6025
 2026-12-13 18:36:46,tfidf_subword_logreg,text,1,0.6662,0.6314,0.4944,0.5973
 2026-12-13 18:36:47,tfidf_subword_logreg,text,2,0.6294,0.5292,0.5064,0.555
