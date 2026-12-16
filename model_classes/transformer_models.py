@@ -4,10 +4,11 @@ from transformers import AutoModel
 
 
 class BoundarySpanRepresentationExtractor(nn.Module):
-    """Combina 4 segnali contestuali: [CLS] / <s> (contesto globale), embedding contestuale del token di apertura [TGT],
-    media dei token interni allo span ([TGT] ... [/TGT]), embedding contestuale del token di chiusura [/TGT]
-    e li proietta in uno spazio normalizzato"""
-
+    """
+    Estrae una rappresentazione span-aware combinando 4 vettori contestuali:
+    [CLS] (contesto globale), embedding di [TGT] (apertura), media dei token interni allo span
+    ed embedding di [/TGT] (chiusura), proiettandoli infine in uno spazio normalizzato.
+    """
     def __init__(
         self,
         model_name: str,
@@ -18,6 +19,7 @@ class BoundarySpanRepresentationExtractor(nn.Module):
     ):
         super().__init__()
         self.encoder = AutoModel.from_pretrained(model_name)
+        # Ridimensiona la matrice degli embedding per includere i token speciali [TGT] e [/TGT]
         self.encoder.resize_token_embeddings(vocab_size)
 
         self.tgt_start_id = tgt_start_id
@@ -25,6 +27,8 @@ class BoundarySpanRepresentationExtractor(nn.Module):
 
         hidden_size = self.encoder.config.hidden_size
         self.out_dim = hidden_size
+
+        # Proiezione che comprime la concatenazione dei 4 vettori (4 * hidden_size -> hidden_size)
         self.span_proj = nn.Sequential(
             nn.Linear(hidden_size * 4, hidden_size),
             nn.LayerNorm(hidden_size),
@@ -34,8 +38,8 @@ class BoundarySpanRepresentationExtractor(nn.Module):
 
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
         outputs = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
-        seq_output = outputs.last_hidden_state  # [B, L, H]
-        cls_repr = seq_output[:, 0, :]          # [B, H]
+        seq_output = outputs.last_hidden_state  # [batch_size, seq_len, hidden_size]
+        cls_repr = seq_output[:, 0, :]          # rappresentazione globale del primo token ([CLS] / <s>)
 
         batch_size = seq_output.size(0)
         start_reprs, span_means, end_reprs = [], [], []
@@ -45,6 +49,7 @@ class BoundarySpanRepresentationExtractor(nn.Module):
             start_pos = (ids_i == self.tgt_start_id).nonzero(as_tuple=True)[0]
             end_pos = (ids_i == self.tgt_end_id).nonzero(as_tuple=True)[0]
 
+            # Se entrambi i marcatori sono presenti nell'ordine corretto, estrae bordi e media interna
             if len(start_pos) > 0 and len(end_pos) > 0 and end_pos[0] > start_pos[0]:
                 s = start_pos[0].item()
                 e = end_pos[0].item()
@@ -55,6 +60,7 @@ class BoundarySpanRepresentationExtractor(nn.Module):
                 else:
                     span_vec = 0.5 * (start_vec + end_vec)
             else:
+                # Fallback sulla media dei token validi nel caso lo span sia stato troncato
                 valid_len = max(1, int(attention_mask[i].sum().item()))
                 fallback = seq_output[i, :valid_len, :].mean(dim=0)
                 start_vec, span_vec, end_vec = fallback, fallback, fallback
@@ -63,6 +69,7 @@ class BoundarySpanRepresentationExtractor(nn.Module):
             span_means.append(span_vec)
             end_reprs.append(end_vec)
 
+        # Concatena contesto globale, marcatore iniziale, media dello span e marcatore finale
         combined = torch.cat(
             [
                 cls_repr,
@@ -76,7 +83,7 @@ class BoundarySpanRepresentationExtractor(nn.Module):
 
 
 class SpanAwareSingleTaskModel(nn.Module):
-    """Classificatore Single-Task per uno specifico subtask."""
+    """Modello Single-Task con estrattore span-aware e singola testa lineare di classificazione."""
     def __init__(
         self,
         model_name: str,
@@ -98,7 +105,7 @@ class SpanAwareSingleTaskModel(nn.Module):
 
 
 class SpanAwareMultiTaskModel(nn.Module):
-    """Encoder condiviso con tutti e tre i task di classificazione gerarchiche (ST1, ST2, ST3)."""
+    """Modello Multi-Task con backbone span-aware condiviso e tre teste parallele per ST1, ST2 e ST3."""
     def __init__(
         self,
         model_name: str,
@@ -112,9 +119,9 @@ class SpanAwareMultiTaskModel(nn.Module):
             model_name, vocab_size, tgt_start_id, tgt_end_id, dropout=dropout
         )
         dim = self.backbone.out_dim
-        self.head_st1 = nn.Linear(dim, 2)
-        self.head_st2 = nn.Linear(dim, 2)
-        self.head_st3 = nn.Linear(dim, 3)
+        self.head_st1 = nn.Linear(dim, 2)  # 0 (Esplicito) vs 1 (Implicito)
+        self.head_st2 = nn.Linear(dim, 2)  # PPP vs IMP
+        self.head_st3 = nn.Linear(dim, 3)  # IMPconv, IMPgen, IMPcvrs
 
     def forward(
         self, input_ids: torch.Tensor, attention_mask: torch.Tensor

@@ -5,9 +5,10 @@ import torch
 from torch.utils.data import Dataset
 from utils import load_config, read_impols_csv
 
-
+# Regex per individuare lo span annotato con <s>...</s> anche su più righe
 SPAN_PATTERN = re.compile(r"<s>(.*?)</s>", flags=re.DOTALL)
 
+# Mappature bidirezionali etichetta <-> indice numerico per ST2 e ST3
 ST2_LABEL2ID = {"PPP": 0, "IMP": 1}
 ST2_ID2LABEL = {0: "PPP", 1: "IMP"}
 
@@ -18,8 +19,10 @@ ST3_ID2LABEL = {0: "IMPconv", 1: "IMPgen", 2: "IMPcvrs"}
 def format_span_text(
     text: str, start_tok: str = "[TGT]", end_tok: str = "[/TGT]"
 ) -> tuple[str, str, str, str]:
-    """ Converte <s>...</s> in [TGT]...[/TGT] ed estrae: testo completo marcato, segmento target (span),
-    contesto precedente (left_context), contesto successivo (right_context)"""
+    """
+    Sostituisce <s>...</s> con i token speciali [TGT] e [/TGT] ed estrae
+    il testo completo marcato, il segmento target (span), il contesto precedente e il contesto successivo.
+    """
     match = SPAN_PATTERN.search(text)
     if match:
         target_span = match.group(1).strip()
@@ -30,6 +33,7 @@ def format_span_text(
         left_ctx = ""
         right_ctx = ""
 
+    # Inserisce spazi attorno ai marcatori per evitare che si fondano con le parole adiacenti
     formatted_text = text.replace("<s>", f" {start_tok} ").replace("</s>", f" {end_tok} ")
     formatted_text = re.sub(r"\s+", " ", formatted_text).strip()
     return formatted_text, target_span, left_ctx, right_ctx
@@ -38,34 +42,40 @@ def format_span_text(
 def center_window_around_span(
     text_marked: str, start_tok: str = "[TGT]", max_words: int = 180
 ) -> str:
-    """Mantiene una finestra di parole centrata su [TGT] per evitare troncamenti dello span."""
+    """Ritaglia una finestra di al massimo `max_words` parole centrata su [TGT] per evitare troncamenti dello span."""
     words = text_marked.split()
     if len(words) <= max_words or start_tok not in words:
         return text_marked
+
     tgt_idx = words.index(start_tok)
     half = max_words // 2
     start = max(0, tgt_idx - half)
     end = min(len(words), start + max_words)
+
+    # Se la finestra tocca la fine del testo, arretra l'inizio per mantenere comunque `max_words` parole
     if end - start < max_words:
         start = max(0, end - max_words)
     return " ".join(words[start:end])
 
 
 def load_unified_split(split: str = "train", config_path: str = "config/config.yaml") -> pd.DataFrame:
-    """Unisce i 3 CSV tramite 'id' in un unico DataFrame."""
+    """Carica i 3 CSV di un split (train o test), li unisce tramite 'id' e separa span e contesti."""
     cfg = load_config(config_path)
     base_dir = Path(cfg["paths"]["train_dir"] if split == "train" else cfg["paths"]["test_dir"])
     start_tok = cfg["models"]["span_start_token"]
     end_tok = cfg["models"]["span_end_token"]
 
+    # Lettura dei tre file tabellari del task
     df1 = read_impols_csv(base_dir / f"impols_task1.{split}.csv").rename(columns={"tag": "st1_label"})
     df2 = read_impols_csv(base_dir / f"impols_task2.{split}.csv")[["id", "tag"]].rename(columns={"tag": "st2_label"})
     df3 = read_impols_csv(base_dir / f"impols_task3.{split}.csv")[["id", "tag"]].rename(columns={"tag": "st3_label"})
 
+    # Merge a sinistra su ST1, gli esempi non applicabili a ST2/ST3 restano NaN
     df = df1.merge(df2, on="id", how="left").merge(df3, on="id", how="left")
     df["id"] = df["id"].astype(str)
     df["st1_label"] = df["st1_label"].astype(int)
 
+    # Estrazione del testo marcato, dello span target e dei due contesti laterali
     parsed = df["text"].apply(lambda t: format_span_text(str(t), start_tok, end_tok))
     df["text_marked"] = [p[0] for p in parsed]
     df["span_text"] = [p[1] for p in parsed]
@@ -76,12 +86,13 @@ def load_unified_split(split: str = "train", config_path: str = "config/config.y
 
 
 class IMPOLSTextDataset(Dataset):
-
+    """Dataset PyTorch per i modelli Transformer testuali con finestra centrata sullo span target."""
     def __init__(self, df: pd.DataFrame, tokenizer, max_length: int = 256, start_tok: str = "[TGT]"):
         self.df = df.reset_index(drop=True)
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.start_tok = start_tok
+        # Stima delle parole (~0.7 parole per subword) per restare entro max_length token
         self.max_words = max(120, int(max_length * 0.7))
 
     def __len__(self) -> int:
@@ -90,7 +101,7 @@ class IMPOLSTextDataset(Dataset):
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         row = self.df.iloc[idx]
         text = center_window_around_span(row["text_marked"], self.start_tok, max_words=self.max_words)
-
+        # Tokenizzazione senza padding fisso, il padding viene applicato dinamicamente per batchdt
         enc = self.tokenizer(
             text,
             truncation=True,
@@ -98,6 +109,7 @@ class IMPOLSTextDataset(Dataset):
             return_tensors="pt",
         )
 
+        # Le etichette assenti (NaN) vengono mappate a -100 per essere ignorate dalla CrossEntropyLoss
         st1 = int(row["st1_label"])
         st2 = ST2_LABEL2ID[row["st2_label"]] if pd.notna(row["st2_label"]) else -100
         st3 = ST3_LABEL2ID[row["st3_label"]] if pd.notna(row["st3_label"]) else -100
@@ -112,7 +124,7 @@ class IMPOLSTextDataset(Dataset):
 
 
 def collate_impols_batch(batch: list[dict[str, torch.Tensor]], pad_token_id: int = 0) -> dict[str, torch.Tensor]:
-    """Padding dinamico fino alla lunghezza massima del singolo batch per ridurre la memoria MPS"""
+    """Applica padding dinamico fino alla lunghezza massima del singolo batch per ridurre memoria e calcolo."""
     max_len = max(item["input_ids"].size(0) for item in batch)
     batch_size = len(batch)
 

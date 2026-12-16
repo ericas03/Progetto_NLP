@@ -1,5 +1,6 @@
 import os
 
+# Disattiva barre di progresso, warning e warning del tokenizer
 os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 os.environ["HF_HUB_VERBOSITY"] = "error"
 os.environ["TRANSFORMERS_VERBOSITY"] = "error"
@@ -45,6 +46,7 @@ except ImportError:
 
 
 def get_device(requested: str = "cpu") -> torch.device:
+    """Seleziona il device limitando i thread in caso di CPU."""
     if requested == "cpu":
         torch.set_num_threads(4)
         return torch.device("cpu")
@@ -57,6 +59,7 @@ def get_device(requested: str = "cpu") -> torch.device:
 
 
 def clear_device_cache(device: torch.device) -> None:
+    """Libera memoria RAM e cache GPU/MPS tra un fold e l'altro."""
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -65,12 +68,14 @@ def clear_device_cache(device: torch.device) -> None:
 
 
 def save_checkpoint_atomic(obj: dict, path: Path) -> None:
+    """Salva il checkpoint su file temporaneo e poi lo rinomina per evitare file corrotti."""
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     torch.save(obj, tmp_path)
     tmp_path.replace(path)
 
 
 def build_tokenizer(model_name: str, start_tok: str, end_tok: str):
+    """Carica il tokenizer del modello e aggiunge i token speciali per delimitare lo span target."""
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     tokenizer.add_special_tokens({"additional_special_tokens": [start_tok, end_tok]})
     start_id = tokenizer.convert_tokens_to_ids(start_tok)
@@ -96,6 +101,7 @@ def build_optimizer(model: nn.Module, base_lr: float, weight_decay: float) -> Ad
 
 
 def build_val_loader(val_df: pd.DataFrame, tokenizer, cfg: dict, batch_size: int) -> DataLoader:
+    """Costruisce il DataLoader di validazione con padding dinamico per batch."""
     max_len = int(cfg["models"]["max_length"])
     val_ds = IMPOLSTextDataset(val_df, tokenizer, max_len, cfg["models"]["span_start_token"])
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
@@ -116,6 +122,7 @@ def predict_single_head_from_state(
     device: torch.device,
     batch_size: int = 8,
 ) -> np.ndarray:
+    """Esegue inferenza su un modello single-task caricato da checkpoint."""
     val_loader = build_val_loader(val_df, tokenizer, cfg, batch_size)
     model = SpanAwareSingleTaskModel(model_name, len(tokenizer), start_id, end_id, num_classes)
     model.load_state_dict(state_dict)
@@ -144,6 +151,7 @@ def predict_multitask_from_state(
     device: torch.device,
     batch_size: int = 8,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Esegue inferenza su un modello multi-task caricato da checkpoint."""
     val_loader = build_val_loader(val_df, tokenizer, cfg, batch_size)
     model = SpanAwareMultiTaskModel(model_name, len(tokenizer), start_id, end_id)
     model.load_state_dict(state_dict)
@@ -176,6 +184,7 @@ def train_single_head(
     batch_size: int = 8,
     grad_accum_steps: int = 2,
 ) -> tuple[np.ndarray, dict]:
+    """Addestra un modello single-task per un singolo subtask e restituisce probabilità e pesi migliori."""
     max_len = int(cfg["models"]["max_length"])
     train_ds = IMPOLSTextDataset(train_df, tokenizer, max_len, cfg["models"]["span_start_token"])
 
@@ -209,6 +218,7 @@ def train_single_head(
             raw_loss = criterion(logits, batch[label_col].to(device))
             running_loss += raw_loss.item()
 
+            # Gradient accumulation per simulare un batch effettivo più grande
             loss = raw_loss / grad_accum_steps
             loss.backward()
 
@@ -218,6 +228,7 @@ def train_single_head(
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
 
+        # Valutazione a fine epoca sul fold di validazione
         model.eval()
         all_probs, all_labels = [], []
         with torch.no_grad():
@@ -254,6 +265,7 @@ def train_multitask_fold(
     batch_size: int = 8,
     grad_accum_steps: int = 2,
 ) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray], dict]:
+    """Addestra un modello multi-task con encoder condiviso su ST1, ST2 e ST3 contemporaneamente."""
     max_len = int(cfg["models"]["max_length"])
     train_ds = IMPOLSTextDataset(train_df, tokenizer, max_len, cfg["models"]["span_start_token"])
 
@@ -288,6 +300,8 @@ def train_multitask_fold(
             y3 = batch["st3_label"].to(device)
 
             l1, l2, l3 = model(batch["input_ids"].to(device), batch["attention_mask"].to(device))
+
+            # Loss combinata con pesi maggiori su ST2 e ST3 per compensare il minor numero di esempi
             raw_loss = criterion(l1, y1)
             if (y2 != -100).any():
                 raw_loss = raw_loss + 1.5 * criterion(l2, y2)
@@ -304,6 +318,7 @@ def train_multitask_fold(
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
 
+        # Valutazione congiunta sui 3 subtask a fine epoca
         model.eval()
         p1_list, p2_list, p3_list = [], [], []
         y1_list, y2_list, y3_list = [], [], []
@@ -340,6 +355,7 @@ def train_multitask_fold(
 
 
 def main() -> None:
+    """Gestisce la 5-fold CV speaker-disjoint per i modelli Transformer testuali."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", choices=["bert", "umberto"], required=True)
     parser.add_argument("--arch", choices=["singletask", "multitask"], default="singletask")
@@ -385,6 +401,7 @@ def main() -> None:
         ckpt_path = ckpt_dir / f"fold_{fold_idx}.pt"
         from_ckpt = False
 
+        # Se --resume è attivo e il checkpoint esiste già, salta il training e ricava solo le predizioni OOF
         if args.resume and ckpt_path.exists():
             from_ckpt = True
             ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
@@ -405,6 +422,7 @@ def main() -> None:
             del ckpt
             clear_device_cache(device)
         elif args.arch == "singletask":
+            # Addestra tre modelli separati: ST1 su tutto, ST2 sugli impliciti, ST3 sulle implicature
             print(f"\n[Fold {fold_idx}] Training ST1...")
             p1, st1_state = train_single_head(
                 train_df, val_df, "st1_label", 2, model_name, tokenizer, start_id, end_id,
@@ -422,6 +440,7 @@ def main() -> None:
             )
             save_checkpoint_atomic({"st1": st1_state, "st2": st2_state, "st3": st3_state}, ckpt_path)
         else:
+            # Addestra un unico modello condiviso sui 3 subtask
             print(f"\n[Fold {fold_idx}] Training Multi-Task (ST1+ST2+ST3)...")
             (p1, p2, p3), mt_state = train_multitask_fold(
                 train_df, val_df, model_name, tokenizer, start_id, end_id,
@@ -429,6 +448,7 @@ def main() -> None:
             )
             save_checkpoint_atomic(mt_state, ckpt_path)
 
+        # Calcolo predizioni e Macro-F1 sui rispettivi sottoinsiemi di validazione
         st1_pred = p1.argmax(axis=1)
         st2_pred = np.array([ST2_ID2LABEL[i] for i in p2.argmax(axis=1)])
         st3_pred = np.array([ST3_ID2LABEL[i] for i in p3.argmax(axis=1)])
@@ -453,25 +473,26 @@ def main() -> None:
             f"ST3={f1_st3:.4f} | AVG={fold_m['macro_f1_avg']:.4f}"
         )
 
-        for i, row in val_df.iterrows():
+        # Raccolta delle predizioni Out-Of-Fold del fold corrente
+        for i, row in enumerate(val_df.itertuples(index=False)):
             oof_records.append({
-                "id": row["id"],
+                "id": row.id,
                 "fold": fold_idx,
-                "st1_gold": row["st1_label"],
+                "st1_gold": row.st1_label,
                 "st1_pred": int(st1_pred[i]),
                 "st1_prob_1": float(p1[i, 1]),
-                "st2_gold": row["st2_label"],
+                "st2_gold": row.st2_label,
                 "st2_pred": st2_pred[i],
                 "st2_prob_IMP": float(p2[i, 1]),
-                "st3_gold": row["st3_label"],
+                "st3_gold": row.st3_label,
                 "st3_pred": st3_pred[i],
                 "st3_prob_IMPconv": float(p3[i, 0]),
                 "st3_prob_IMPgen": float(p3[i, 1]),
                 "st3_prob_IMPcvrs": float(p3[i, 2]),
             })
 
+    # Media sui 5 fold e salvataggio finale delle predizioni OOF
     oof_df = pd.DataFrame(oof_records)
-
     mean_m = {k: float(np.mean([s[k] for s in fold_scores])) for k in fold_scores[0]}
     log_metrics_to_csv(exp_name, "text", "mean_5fold", mean_m)
     print("-" * 70)

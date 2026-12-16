@@ -9,6 +9,7 @@ import yaml
 
 
 def load_config(config_path: str = "config/config.yaml") -> dict[str, Any]:
+    """Carica il file di configurazione YAML del progetto."""
     with open(config_path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
 
@@ -25,6 +26,7 @@ def read_impols_csv(filepath: str | Path) -> pd.DataFrame:
 
 
 def set_seed(seed: int = 42) -> None:
+    """Fissa i seed di Python, NumPy e PyTorch per rendere riproducibili gli esperimenti."""
     random.seed(seed)
     np.random.seed(seed)
     try:
@@ -37,6 +39,7 @@ def set_seed(seed: int = 42) -> None:
 
 
 def save_json(data: dict[str, Any], filepath: str | Path) -> None:
+    """Salva un dizionario in formato JSON creando le cartelle se mancanti."""
     path = Path(filepath)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
@@ -67,6 +70,7 @@ def log_metrics_to_csv(
 
     if path.exists():
         df_existing = pd.read_csv(path)
+        # Rimuove l'eventuale riga precedente dello stesso esperimento/modalità/fold prima di accodare quella nuova
         mask = (
             (df_existing["experiment"] == row["experiment"])
             & (df_existing["modality"] == row["modality"])
