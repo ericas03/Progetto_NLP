@@ -25,3 +25,16 @@ training:
   learning_rate: 2.0e-5
   weight_decay: 0.01
   epochs: 5
+
+audio:
+  sample_rate: 16000
+  n_fft: 400
+  win_length: 400
+  hop_length: 160
+  n_mels: 80
+  trim_top_db: 25
+  span_margin_sec: 5.0
+  max_ssl_sec: 25.0
+  features_dir: "data/processed/audio_features"
+  wav2vec2_name: "facebook/wav2vec2-base"
+  hubert_name: "facebook/hubert-base-ls960"
