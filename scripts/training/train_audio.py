@@ -33,7 +33,7 @@ def load_audio_matrix(features_dir: Path, feature_key: str, df_ids: pd.Series) -
     if not npz_path.exists():
         raise FileNotFoundError(
             f"File feature audio non trovato: {npz_path}. "
-            f"Esegui prima extract_audio_features.py --features {file_prefix} --splits train"
+            f"Esegui prima: python -m scripts.preprocessing.extract_audio_features --features {file_prefix} --splits train"
         )
 
     data = np.load(npz_path, allow_pickle=False)
